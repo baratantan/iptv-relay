@@ -1,10 +1,22 @@
-const crypto = require("node:crypto");
+import http from "node:http";
+import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
 
 const STB_UA =
   "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
 const MAX_REDIRECTS = 5;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_BINARY_BYTES = 3 * 1024 * 1024;
+
+function sendJson(res, statusCode, payload) {
+  const data = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(data),
+    "Cache-Control": "no-store",
+  });
+  res.end(data);
+}
 
 function safeEqual(a, b) {
   const ab = Buffer.from(String(a || ""), "utf8");
@@ -82,9 +94,7 @@ async function fetchWithRedirects(targetUrl, headers, followRedirects = true, ti
   const maxHops = followRedirects ? MAX_REDIRECTS : 0;
 
   for (let hop = 0; hop <= maxHops; hop++) {
-    if (!isPublicHttpUrl(currentUrl)) {
-      throw new Error("Blocked private or invalid URL");
-    }
+    if (!isPublicHttpUrl(currentUrl)) throw new Error("Blocked private or invalid URL");
     const resp = await fetch(currentUrl, {
       method: "GET",
       headers,
@@ -96,9 +106,7 @@ async function fetchWithRedirects(targetUrl, headers, followRedirects = true, ti
       try { await resp.body?.cancel(); } catch {}
       if (!loc) return { resp, finalUrl: currentUrl };
       const nextUrl = new URL(loc, currentUrl).toString();
-      if (!isPublicHttpUrl(nextUrl)) {
-        throw new Error("Blocked redirect to private or invalid URL");
-      }
+      if (!isPublicHttpUrl(nextUrl)) throw new Error("Blocked redirect to private or invalid URL");
       currentUrl = nextUrl;
       continue;
     }
@@ -137,22 +145,15 @@ async function handleCreateLink(body, res) {
   const cmd = String(body.cmd || "").trim();
   const mediaType = body.type === "vod" || body.type === "series" ? body.type : "itv";
 
-  if (!portal || !mac) {
-    return res.status(400).json({ ok: false, error: "missing portal or mac" });
-  }
-  if (!cmd) {
-    return res.status(400).json({ ok: false, error: "missing cmd" });
-  }
-  if (!isPublicHttpUrl(portal)) {
-    return res.status(403).json({ ok: false, error: "blocked portal url" });
-  }
+  if (!portal || !mac) return sendJson(res, 400, { ok: false, error: "missing portal or mac" });
+  if (!cmd) return sendJson(res, 400, { ok: false, error: "missing cmd" });
+  if (!isPublicHttpUrl(portal)) return sendJson(res, 403, { ok: false, error: "blocked portal url" });
 
   const prefixes = body.prefix
     ? [String(body.prefix)]
     : ["/portal.php", "/server/load.php", "/c/server/load.php"];
 
   let lastError = "handshake failed";
-
   for (const prefix of prefixes) {
     try {
       const hr = await fetch(
@@ -174,7 +175,6 @@ async function handleCreateLink(body, res) {
       }
 
       const authHdrs = stbHeaders(portal, mac, { Authorization: `Bearer ${token}` });
-
       await fetch(`${portal}${prefix}?type=stb&action=get_profile&JsHttpRequest=1-xml`, {
         headers: authHdrs,
         signal: AbortSignal.timeout(10000),
@@ -183,10 +183,7 @@ async function handleCreateLink(body, res) {
       let cu = `${portal}${prefix}?type=${mediaType}&action=create_link&cmd=${encodeURIComponent(cmd)}&JsHttpRequest=1-xml`;
       if (body.series) cu += `&series=${encodeURIComponent(String(body.series))}`;
 
-      const cr = await fetch(cu, {
-        headers: authHdrs,
-        signal: AbortSignal.timeout(10000),
-      });
+      const cr = await fetch(cu, { headers: authHdrs, signal: AbortSignal.timeout(10000) });
       if (cr.status !== 200) {
         lastError = `create_link(${prefix}): HTTP ${cr.status}`;
         continue;
@@ -197,13 +194,12 @@ async function handleCreateLink(body, res) {
         lastError = `create_link(${prefix}): empty js.cmd`;
         continue;
       }
-      return res.status(200).json({ ok: true, url: link, prefix });
+      return sendJson(res, 200, { ok: true, url: link, prefix });
     } catch (e) {
       lastError = e?.message || "createlink error";
     }
   }
-
-  return res.status(502).json({ ok: false, error: lastError });
+  return sendJson(res, 502, { ok: false, error: lastError });
 }
 
 async function handleProxy(body, res) {
@@ -211,12 +207,8 @@ async function handleProxy(body, res) {
   const followRedirects = body.followRedirects !== false;
   const wantBinary = Boolean(body.binary);
 
-  if (!targetUrl) {
-    return res.status(400).json({ ok: false, error: "missing url" });
-  }
-  if (!isPublicHttpUrl(targetUrl)) {
-    return res.status(403).json({ ok: false, error: "blocked target url" });
-  }
+  if (!targetUrl) return sendJson(res, 400, { ok: false, error: "missing url" });
+  if (!isPublicHttpUrl(targetUrl)) return sendJson(res, 403, { ok: false, error: "blocked target url" });
 
   const headers = sanitizeForwardHeaders(body.headers);
 
@@ -225,7 +217,7 @@ async function handleProxy(body, res) {
     fetched = await fetchWithRedirects(targetUrl, headers, followRedirects, 15000);
   } catch (e) {
     const msg = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timeout" : (e?.message || "fetch error");
-    return res.status(200).json({ ok: false, status: 502, error: msg });
+    return sendJson(res, 200, { ok: false, status: 502, error: msg });
   }
 
   const { resp, finalUrl } = fetched;
@@ -236,7 +228,7 @@ async function handleProxy(body, res) {
 
   if (upStatus >= 400) {
     const preview = await resp.text().catch(() => "");
-    return res.status(200).json({
+    return sendJson(res, 200, {
       ok: false,
       status: upStatus,
       upstreamStatus: upStatus,
@@ -256,15 +248,9 @@ async function handleProxy(body, res) {
     buf = await readLimitedBytes(resp, looksText ? MAX_TEXT_BYTES : MAX_BINARY_BYTES);
   } catch (e) {
     if (e?.code === "BODY_TOO_LARGE") {
-      return res.status(200).json({
-        ok: false,
-        status: 413,
-        upstreamStatus: 413,
-        finalUrl,
-        error: e.message,
-      });
+      return sendJson(res, 200, { ok: false, status: 413, upstreamStatus: 413, finalUrl, error: e.message });
     }
-    return res.status(200).json({ ok: false, status: 502, finalUrl, error: e?.message || "read error" });
+    return sendJson(res, 200, { ok: false, status: 502, finalUrl, error: e?.message || "read error" });
   }
 
   const isM3u =
@@ -272,7 +258,7 @@ async function handleProxy(body, res) {
     buf.subarray(0, 64).toString("utf8").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
 
   if (looksText || isM3u) {
-    return res.status(200).json({
+    return sendJson(res, 200, {
       ok: true,
       status: upStatus,
       finalUrl,
@@ -283,7 +269,7 @@ async function handleProxy(body, res) {
     });
   }
 
-  return res.status(200).json({
+  return sendJson(res, 200, {
     ok: true,
     status: upStatus,
     finalUrl,
@@ -294,21 +280,47 @@ async function handleProxy(body, res) {
   });
 }
 
-module.exports = async function handler(req, res) {
-  if (req.method !== "POST") {
-    return res.status(405).json({ ok: false, error: "method not allowed" });
+export default async function handler(req, res) {
+  try {
+    if (req.url === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method === "GET") {
+      return sendJson(res, 200, { ok: true, ops: ["createlink", "proxy"] });
+    }
+    if (req.method !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "method not allowed" });
+    }
+
+    const expectedSecret = String(process.env.RELAY_SECRET || "").trim();
+    const providedSecret = String(req.headers["x-relay-secret"] || "").trim();
+    if (!expectedSecret || !safeEqual(providedSecret, expectedSecret)) {
+      return sendJson(res, 401, { ok: false, error: "unauthorized" });
+    }
+
+    const body = await readBody(req);
+    const op = String(body.op || "createlink").toLowerCase();
+
+    if (op === "proxy") return await handleProxy(body, res);
+    if (op === "createlink") return await handleCreateLink(body, res);
+    return sendJson(res, 400, { ok: false, error: `unsupported op: ${op}` });
+  } catch (err) {
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: err?.message || "internal error" });
+    }
   }
+}
 
-  const expectedSecret = String(process.env.RELAY_SECRET || "").trim();
-  const providedSecret = String(req.headers["x-relay-secret"] || "").trim();
-  if (!expectedSecret || !safeEqual(providedSecret, expectedSecret)) {
-    return res.status(401).json({ ok: false, error: "unauthorized" });
-  }
-
-  const body = await readBody(req);
-  const op = String(body.op || "createlink").toLowerCase();
-
-  if (op === "proxy") return handleProxy(body, res);
-  if (op === "createlink") return handleCreateLink(body, res);
-  return res.status(400).json({ ok: false, error: `unsupported op: ${op}` });
-};
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (!process.env.VERCEL && isMain) {
+  const port = Number(process.env.PORT) || 3000;
+  http.createServer((req, res) => {
+    handler(req, res).catch((err) => {
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: err?.message || "internal error" });
+    });
+  }).listen(port, "0.0.0.0", () => {
+    console.log(`iptv-relay listening on :${port}`);
+  });
+}
