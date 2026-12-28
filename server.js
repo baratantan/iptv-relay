@@ -1,221 +1,314 @@
-// ═══════════════════════════════════════════════════════
-// IPTV Relay (full-session) — ينفّذ جلسة Stalker كاملة في طلب واحد
-// من IP نظيف (Vercel/AWS) غير تابع لـ Cloudflare.
-//
-// الجلسة كاملة داخل طلب واحد = نفس الـIP مضمون (handshake → create_link).
-// الأمان: يشترط سرًّا (X-Relay-Secret) ويقيّد المضيفين (ALLOW_HOSTS).
-// ═══════════════════════════════════════════════════════
+const crypto = require("node:crypto");
 
-const http = require("http");
-const { URL } = require("url");
+const STB_UA =
+  "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
+const MAX_REDIRECTS = 5;
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+const MAX_BINARY_BYTES = 3 * 1024 * 1024;
 
-const PORT = process.env.PORT || 8080;
-const RELAY_SECRET = process.env.RELAY_SECRET || "change-me-to-a-long-random-string";
-const ALLOW_HOSTS = (process.env.ALLOW_HOSTS || "")
-  .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-
-const STB_UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3";
-const PREFIXES = ["/portal.php", "/server/load.php", "/stalker_portal/server/load.php", "/c/portal.php"];
-
-function stbHeaders(host, mac, extra = {}) {
-  const h = {
-    "User-Agent": STB_UA,
-    "Accept": "*/*",
-    "Accept-Encoding": "identity",
-    "Connection": "close",
-    "Referer": host.replace(/\/+$/, "") + "/c/",
-    ...extra,
-  };
-  if (mac) {
-    h["Cookie"] = `mac=${encodeURIComponent(mac)}; stb_lang=en; timezone=Europe/London`;
-    h["X-User-Agent"] = "Model: MAG250; Link: WiFi";
-  }
-  return h;
+function safeEqual(a, b) {
+  const ab = Buffer.from(String(a || ""), "utf8");
+  const bb = Buffer.from(String(b || ""), "utf8");
+  if (!ab.length || ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
 }
 
-function normalizeMacHost(host) {
-  if (!host) return host;
-  host = String(host).trim();
-  if (!/^https?:\/\//i.test(host)) host = "http://" + host;
+function isPrivateHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (h === "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^0\./.test(h) || /^169\.254\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  const m100 = h.match(/^100\.(\d+)\./);
+  if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
+  return false;
+}
+
+function isPublicHttpUrl(rawUrl) {
   try {
-    const u = new URL(host);
-    const authMatch = host.match(/^https?:\/\/([^\/?#]+)/i);
-    const authority = authMatch ? authMatch[1] : u.host;
-    const p = u.pathname.replace(/\/+$/, "");
-    const low = p.toLowerCase();
-    if (low.includes("/stalker_portal")) {
-      const idx = low.indexOf("/stalker_portal");
-      return `${u.protocol}//${authority}${p.slice(0, idx + "/stalker_portal".length)}`;
-    }
-    return `${u.protocol}//${authority}`;
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    return !isPrivateHost(u.hostname);
   } catch {
-    return host.replace(/\/+$/, "");
+    return false;
   }
 }
 
-async function stalkerLogin(b, mac) {
-  for (const p of PREFIXES) {
-    try {
-      const url = `${b}${p}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`;
-      const r = await fetch(url, { headers: stbHeaders(b, mac), signal: AbortSignal.timeout(10000), redirect: "follow" });
-      if (r.status !== 200) continue;
-      const txt = await r.text();
-      const m = txt.match(/"token"\s*:\s*"([^"]+)"/) || txt.match(/token["']?\s*[:=]\s*["']?([A-Za-z0-9]{8,})/i);
-      const token = m ? m[1] : null;
-      if (!token) continue;
-      try {
-        const purl = `${b}${p}?type=stb&action=get_profile&JsHttpRequest=1-xml`;
-        await fetch(purl, { headers: stbHeaders(b, mac, { Authorization: `Bearer ${token}` }), signal: AbortSignal.timeout(10000) });
-      } catch (_) {}
-      return { token, prefix: p };
-    } catch (_) {}
+function sanitizeForwardHeaders(input) {
+  const out = {};
+  if (input && typeof input === "object") {
+    for (const [k, v] of Object.entries(input)) {
+      if (v == null) continue;
+      const lk = k.toLowerCase();
+      if (["host", "connection", "content-length", "x-relay-secret"].includes(lk)) continue;
+      out[k] = String(v);
+    }
   }
-  return null;
-}
-
-async function stalkerCreateLink(b, mac, token, prefix, cmd) {
-  try {
-    const url = `${b}${prefix}?type=itv&action=create_link&cmd=${encodeURIComponent(cmd)}&JsHttpRequest=1-xml`;
-    const r = await fetch(url, { headers: stbHeaders(b, mac, { Authorization: `Bearer ${token}` }), signal: AbortSignal.timeout(10000) });
-    if (r.status !== 200) return null;
-    const data = JSON.parse(await r.text());
-    let link = (data && data.js && data.js.cmd ? data.js.cmd : "").toString();
-    link = link.replace(/^ffmpeg\s+/i, "").trim();
-    return link || null;
-  } catch { return null; }
-}
-
-async function stalkerGetChannelsPaged(b, mac, token, prefix, maxTotal) {
-  const out = [];
-  const pageSize = 14;
-  const maxPages = Math.ceil(maxTotal / pageSize) + 1;
-  for (let p = 1; p <= maxPages && out.length < maxTotal; p++) {
-    let data = null;
-    try {
-      const url = `${b}${prefix}?type=itv&action=get_ordered_list&genre=*&force_ch_link_check=&fav=0&p=${p}&JsHttpRequest=1-xml`;
-      const r = await fetch(url, { headers: stbHeaders(b, mac, { Authorization: `Bearer ${token}` }), signal: AbortSignal.timeout(10000), redirect: "follow" });
-      if (r.status !== 200) break;
-      data = JSON.parse(await r.text());
-    } catch { break; }
-    const list = (data && data.js && data.js.data) ? data.js.data : [];
-    if (!Array.isArray(list) || list.length === 0) break;
-    for (const ch of list) { if (out.length >= maxTotal) break; out.push(ch); }
-    const total = Number((data && data.js && data.js.total_items) || 0);
-    if (total && p * pageSize >= total) break;
+  if (!Object.keys(out).some((k) => k.toLowerCase() === "user-agent")) {
+    out["User-Agent"] = STB_UA;
   }
   return out;
 }
 
-async function buildM3U(b, mac, login, limit) {
-  const channels = await stalkerGetChannelsPaged(b, mac, login.token, login.prefix, limit);
-  if (!channels.length) return { ok: false, reason: "empty" };
-  const slice = channels.slice(0, limit);
-  const results = new Array(slice.length);
-  let idx = 0;
-  const worker = async () => {
-    while (idx < slice.length) {
-      const i = idx++;
-      const ch = slice[i];
-      const cmd = ch.cmd || (ch.cmds && ch.cmds[0] && ch.cmds[0].url) || "";
-      let url = null;
-      if (cmd) {
-        // v2: لا تعتبر روابط localhost/ch جاهزة — يجب تحليلها عبر create_link
-        const stripped = cmd.replace(/^ffmpeg\s+/i, "").trim();
-        const isReal = /^https?:\/\//i.test(stripped) && !/localhost|127\.0\.0\.1|\/ch\//i.test(stripped);
-        url = isReal ? stripped : await stalkerCreateLink(b, mac, login.token, login.prefix, cmd);
-      }
-      results[i] = { ch, url };
-    }
+function stbHeaders(portalBase, mac, extra = {}) {
+  return {
+    "User-Agent": STB_UA,
+    "Accept": "*/*",
+    "Accept-Encoding": "identity",
+    "Referer": portalBase.replace(/\/+$/, "") + "/c/",
+    "Cookie": `mac=${encodeURIComponent(mac)}; stb_lang=en; timezone=Europe/London`,
+    "X-User-Agent": "Model: MAG250; Link: WiFi",
+    ...extra,
   };
-  const pool = [];
-  for (let k = 0; k < 8; k++) pool.push(worker());
-  await Promise.all(pool);
-  let m3u = "#EXTM3U\n";
-  let resolved = 0;
-  for (const res of results) {
-    if (!res || !res.url) continue;
-    const name = (res.ch.name || "Channel").toString();
-    const logoRaw = res.ch.logo || "";
-    const logo = logoRaw && /^https?:/i.test(logoRaw) ? ` tvg-logo="${logoRaw}"` : "";
-    m3u += `#EXTINF:-1${logo},${name}\n${res.url}\n`;
-    resolved++;
+}
+
+async function readBody(req) {
+  if (req.body && typeof req.body === "object") return req.body;
+  if (typeof req.body === "string") {
+    try { return JSON.parse(req.body); } catch { return {}; }
   }
-  return { ok: resolved > 0, m3u, total: channels.length, resolved };
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch { return {}; }
 }
 
-function send(res, status, obj, type) {
-  res.writeHead(status, {
-    "Content-Type": type || "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
-  });
-  res.end(typeof obj === "string" ? obj : JSON.stringify(obj));
-}
+async function fetchWithRedirects(targetUrl, headers, followRedirects = true, timeoutMs = 15000) {
+  let currentUrl = String(targetUrl || "").trim();
+  const maxHops = followRedirects ? MAX_REDIRECTS : 0;
 
-function readBody(req) {
-  return new Promise((resolve) => {
-    let data = "";
-    req.on("data", (c) => { data += c; if (data.length > 2e6) req.destroy(); });
-    req.on("end", () => { try { resolve(JSON.parse(data || "{}")); } catch { resolve({}); } });
-    req.on("error", () => resolve({}));
-  });
-}
-
-const server = http.createServer(async (req, res) => {
-  // CORS preflight
-  if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, X-Relay-Secret",
+  for (let hop = 0; hop <= maxHops; hop++) {
+    if (!isPublicHttpUrl(currentUrl)) {
+      throw new Error("Blocked private or invalid URL");
+    }
+    const resp = await fetch(currentUrl, {
+      method: "GET",
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    return res.end();
+    if (followRedirects && resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get("location");
+      try { await resp.body?.cancel(); } catch {}
+      if (!loc) return { resp, finalUrl: currentUrl };
+      const nextUrl = new URL(loc, currentUrl).toString();
+      if (!isPublicHttpUrl(nextUrl)) {
+        throw new Error("Blocked redirect to private or invalid URL");
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return { resp, finalUrl: currentUrl };
+  }
+  throw new Error("Too many redirects");
+}
+
+async function readLimitedBytes(resp, maxBytes) {
+  if (!resp.body) return Buffer.alloc(0);
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        const err = new Error(`Upstream body exceeds ${maxBytes} bytes`);
+        err.code = "BODY_TOO_LARGE";
+        throw err;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function handleCreateLink(body, res) {
+  const portal = String(body.portal || "").trim().replace(/\/+$/, "");
+  const mac = String(body.mac || "").trim().toUpperCase();
+  const cmd = String(body.cmd || "").trim();
+  const mediaType = body.type === "vod" || body.type === "series" ? body.type : "itv";
+
+  if (!portal || !mac) {
+    return res.status(400).json({ ok: false, error: "missing portal or mac" });
+  }
+  if (!cmd) {
+    return res.status(400).json({ ok: false, error: "missing cmd" });
+  }
+  if (!isPublicHttpUrl(portal)) {
+    return res.status(403).json({ ok: false, error: "blocked portal url" });
   }
 
-  // فحص صحة
-  if (req.method === "GET") {
-    return send(res, 200, { status: "ok", relay: "iptv-full", ts: Date.now() });
+  const prefixes = body.prefix
+    ? [String(body.prefix)]
+    : ["/portal.php", "/server/load.php", "/c/server/load.php"];
+
+  let lastError = "handshake failed";
+
+  for (const prefix of prefixes) {
+    try {
+      const hr = await fetch(
+        `${portal}${prefix}?type=stb&action=handshake&token=&JsHttpRequest=1-xml`,
+        { headers: stbHeaders(portal, mac), signal: AbortSignal.timeout(10000) }
+      );
+      if (hr.status !== 200) {
+        lastError = `handshake(${prefix}): HTTP ${hr.status}`;
+        continue;
+      }
+      const htxt = await hr.text();
+      const tm =
+        htxt.match(/"token"\s*:\s*"([^"]+)"/) ||
+        htxt.match(/token["']?\s*[:=]\s*["']?([A-Za-z0-9]{8,})/i);
+      const token = tm ? tm[1] : null;
+      if (!token) {
+        lastError = `handshake(${prefix}): empty token`;
+        continue;
+      }
+
+      const authHdrs = stbHeaders(portal, mac, { Authorization: `Bearer ${token}` });
+
+      await fetch(`${portal}${prefix}?type=stb&action=get_profile&JsHttpRequest=1-xml`, {
+        headers: authHdrs,
+        signal: AbortSignal.timeout(10000),
+      }).catch(() => {});
+
+      let cu = `${portal}${prefix}?type=${mediaType}&action=create_link&cmd=${encodeURIComponent(cmd)}&JsHttpRequest=1-xml`;
+      if (body.series) cu += `&series=${encodeURIComponent(String(body.series))}`;
+
+      const cr = await fetch(cu, {
+        headers: authHdrs,
+        signal: AbortSignal.timeout(10000),
+      });
+      if (cr.status !== 200) {
+        lastError = `create_link(${prefix}): HTTP ${cr.status}`;
+        continue;
+      }
+      const data = await cr.json().catch(() => null);
+      const link = String(data?.js?.cmd || "").replace(/^ffmpeg\s+/i, "").trim();
+      if (!link) {
+        lastError = `create_link(${prefix}): empty js.cmd`;
+        continue;
+      }
+      return res.status(200).json({ ok: true, url: link, prefix });
+    } catch (e) {
+      lastError = e?.message || "createlink error";
+    }
   }
 
-  // التحقق من السرّ
-  if ((req.headers["x-relay-secret"] || "") !== RELAY_SECRET) {
-    return send(res, 401, { error: "unauthorized" });
+  return res.status(502).json({ ok: false, error: lastError });
+}
+
+async function handleProxy(body, res) {
+  const targetUrl = String(body.url || "").trim();
+  const followRedirects = body.followRedirects !== false;
+  const wantBinary = Boolean(body.binary);
+
+  if (!targetUrl) {
+    return res.status(400).json({ ok: false, error: "missing url" });
+  }
+  if (!isPublicHttpUrl(targetUrl)) {
+    return res.status(403).json({ ok: false, error: "blocked target url" });
+  }
+
+  const headers = sanitizeForwardHeaders(body.headers);
+
+  let fetched;
+  try {
+    fetched = await fetchWithRedirects(targetUrl, headers, followRedirects, 15000);
+  } catch (e) {
+    const msg = e?.name === "TimeoutError" || e?.name === "AbortError" ? "timeout" : (e?.message || "fetch error");
+    return res.status(200).json({ ok: false, status: 502, error: msg });
+  }
+
+  const { resp, finalUrl } = fetched;
+  const contentType = resp.headers.get("content-type") || "application/octet-stream";
+  const contentRange = resp.headers.get("content-range") || undefined;
+  const acceptRanges = resp.headers.get("accept-ranges") || undefined;
+  const upStatus = resp.status;
+
+  if (upStatus >= 400) {
+    const preview = await resp.text().catch(() => "");
+    return res.status(200).json({
+      ok: false,
+      status: upStatus,
+      upstreamStatus: upStatus,
+      finalUrl,
+      contentType,
+      error: `upstream HTTP ${upStatus}${preview ? ": " + preview.slice(0, 140) : ""}`,
+    });
+  }
+
+  const looksText =
+    !wantBinary &&
+    /mpegurl|text\/|json|xml/i.test(contentType) &&
+    !/^(?:video|audio)\//i.test(contentType);
+
+  let buf;
+  try {
+    buf = await readLimitedBytes(resp, looksText ? MAX_TEXT_BYTES : MAX_BINARY_BYTES);
+  } catch (e) {
+    if (e?.code === "BODY_TOO_LARGE") {
+      return res.status(200).json({
+        ok: false,
+        status: 413,
+        upstreamStatus: 413,
+        finalUrl,
+        error: e.message,
+      });
+    }
+    return res.status(200).json({ ok: false, status: 502, finalUrl, error: e?.message || "read error" });
+  }
+
+  const isM3u =
+    /mpegurl/i.test(contentType) ||
+    buf.subarray(0, 64).toString("utf8").replace(/^\uFEFF/, "").trimStart().startsWith("#EXTM3U");
+
+  if (looksText || isM3u) {
+    return res.status(200).json({
+      ok: true,
+      status: upStatus,
+      finalUrl,
+      contentType,
+      contentRange,
+      acceptRanges,
+      body: buf.toString("utf8"),
+    });
+  }
+
+  return res.status(200).json({
+    ok: true,
+    status: upStatus,
+    finalUrl,
+    contentType,
+    contentRange,
+    acceptRanges,
+    bodyBase64: buf.toString("base64"),
+  });
+}
+
+module.exports = async function handler(req, res) {
+  if (req.method !== "POST") {
+    return res.status(405).json({ ok: false, error: "method not allowed" });
+  }
+
+  const expectedSecret = String(process.env.RELAY_SECRET || "").trim();
+  const providedSecret = String(req.headers["x-relay-secret"] || "").trim();
+  if (!expectedSecret || !safeEqual(providedSecret, expectedSecret)) {
+    return res.status(401).json({ ok: false, error: "unauthorized" });
   }
 
   const body = await readBody(req);
-  const op = (body.op || "login").toString();
-  const portal = (body.portal || "").toString();
-  const mac = (body.mac || "").toString().toUpperCase().trim();
-  let limit = Number(body.limit) || 150;
-  if (limit < 1) limit = 1; if (limit > 400) limit = 400;
+  const op = String(body.op || "createlink").toLowerCase();
 
-  if (!portal || !mac) return send(res, 400, { error: "missing portal or mac" });
-
-  const b = normalizeMacHost(portal).replace(/\/+$/, "");
-  try {
-    const host = new URL(b).hostname.toLowerCase();
-    // v2: أُلغي قيد المضيفين نهائيًا — الحماية عبر السرّ فقط. أي بوابة تُقبل.
-    void host;
-  } catch { return send(res, 400, { error: "bad portal url" }); }
-
-  const login = await stalkerLogin(b, mac);
-  if (!login) return send(res, 200, { ok: false, reason: "login", base: b });
-
-  if (op === "login") {
-    return send(res, 200, { ok: true, token: login.token, prefix: login.prefix, base: b });
-  }
-  if (op === "createlink") {
-    const cmd = (body.cmd || "").toString();
-    if (!cmd) return send(res, 400, { error: "missing cmd" });
-    const link = await stalkerCreateLink(b, mac, login.token, login.prefix, cmd);
-    return send(res, 200, { ok: !!link, url: link, base: b });
-  }
-  if (op === "m3u") {
-    const out = await buildM3U(b, mac, login, limit);
-    return send(res, 200, Object.assign({}, out, { base: b, prefix: login.prefix }));
-  }
-  return send(res, 400, { error: "unknown op" });
-});
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`IPTV full-session relay listening on :${PORT}`);
-});
+  if (op === "proxy") return handleProxy(body, res);
+  if (op === "createlink") return handleCreateLink(body, res);
+  return res.status(400).json({ ok: false, error: `unsupported op: ${op}` });
+};
